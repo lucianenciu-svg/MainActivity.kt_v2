@@ -1,0 +1,732 @@
+@file:OptIn(
+    androidx.media3.common.util.UnstableApi::class,
+    androidx.compose.foundation.ExperimentalFoundationApi::class
+)
+
+package com.example.retrocassetteplayer
+
+import android.os.Bundle
+import androidx.media3.common.C
+import androidx.media3.session.SessionCommand
+import androidx.core.content.ContextCompat
+import android.media.AudioManager
+import com.example.retrocassetteplayer.player.RetroGoguPlayer
+import com.example.retrocassetteplayer.ui.theme.PlayOn
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.ComponentName
+import android.content.ContentUris
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.media.MediaPlayer
+import android.media.audiofx.DynamicsProcessing
+import android.media.audiofx.Equalizer
+import android.media.audiofx.Visualizer
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.MediaStore
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.layout.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
+import androidx.core.content.ContextCompat
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionResult
+import androidx.media3.session.SessionToken
+import com.example.retrocassetteplayer.ui.MusicLibraryContainer
+import com.example.retrocassetteplayer.ui.SplashView
+import com.example.retrocassetteplayer.ui.allSongsList
+import com.example.retrocassetteplayer.ui.isFastForwarding
+import com.example.retrocassetteplayer.ui.isPlayingState
+import com.example.retrocassetteplayer.ui.isRecordingState
+import com.example.retrocassetteplayer.ui.isScanningNet
+import com.example.retrocassetteplayer.ui.musicFolderUris
+import com.example.retrocassetteplayer.ui.networkDevicesList
+import com.example.retrocassetteplayer.ui.refreshTrigger
+import com.example.retrocassetteplayer.ui.selectedSong
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.File
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+private val NeonGreen = Color(0xFF00FF00)
+private val DarkPanel = Color(0xFF050505)
+
+class MainActivity : ComponentActivity() {
+
+    private lateinit var prefs: SharedPreferences
+
+    private var mediaController: MediaController? = null
+    private var equalizer: Equalizer? = null
+    private var dynamicsProcessing: DynamicsProcessing? = null
+    private var visualizer: Visualizer? = null
+
+    private lateinit var networkScanner: NetworkScanner
+    private val CMD_GET_SESSION_ID = "GET_AUDIO_SESSION_ID"
+
+    fun rescanLibrary() {
+        allSongsList = fetchAudioWithDetails(this, prefs)
+        refreshTrigger++
+    }
+       private var audioMagnitude = mutableIntStateOf(0)
+
+    var wasPaused by mutableStateOf(false)
+    var lastPressedBtn by mutableIntStateOf(-1)
+    var currentPosition by mutableLongStateOf(0L)
+    var counterValue by mutableIntStateOf(0)
+    var duration by mutableLongStateOf(0L)
+    var searchQuery by mutableStateOf("")
+
+    var volumeLevel by mutableFloatStateOf(0.7f)
+    var isVolumeVisible by mutableStateOf(false)
+
+    var bassLevel by mutableFloatStateOf(0.5f)
+    var trebleLevel by mutableFloatStateOf(0.5f)
+
+    var playbackMode by mutableIntStateOf(0)
+    var repeatMode by mutableIntStateOf(0)
+    var isFavourite by mutableStateOf(false)
+
+    var skinIndex by mutableIntStateOf(0)
+    var isSettingsOpen by mutableStateOf(false)
+    var osdMessage by mutableStateOf("")
+    var osdColor by mutableStateOf(PlayOn)
+    var playlistsMap by mutableStateOf<Map<String, List<Long>>>(emptyMap())
+    var recFolderUri by mutableStateOf<Uri?>(null)
+
+    private var clickSound: MediaPlayer? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        prefs = getSharedPreferences("RETRO_PREFS", Context.MODE_PRIVATE)
+
+        counterValue = prefs.getInt("saved_counter", 0)
+        volumeLevel = prefs.getFloat("vol_lvl", 0.7f)
+        bassLevel = prefs.getFloat("bass_lvl", 0.5f)
+        trebleLevel = prefs.getFloat("treble_lvl", 0.5f)
+        skinIndex = prefs.getInt("skin_idx", 0)
+
+        clickSound = MediaPlayer.create(this, R.raw.click)
+
+        createNotificationChannel()
+        networkScanner = NetworkScanner(this)
+
+        val serviceIntent = Intent(this, PlaybackService::class.java)
+        if (Build.VERSION.SDK_INT >= 26)
+            startForegroundService(serviceIntent)
+        else
+            startService(serviceIntent)
+
+        val sessionToken = SessionToken(this, ComponentName(this, PlaybackService::class.java))
+        val controllerFuture = MediaController.Builder(this, sessionToken).buildAsync()
+
+        controllerFuture.addListener({
+            try {
+                mediaController = controllerFuture.get()
+                requestAudioSessionId()
+                mediaController?.let { controller ->
+                    val sessionId = controller.audioSessionId
+                    if (sessionId != AudioManager.ERROR) {
+                        setupVisualizer(sessionId)
+                    }
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        }, ContextCompat.getMainExecutor(this))
+
+        setContent {
+            val context = LocalContext.current
+            val configuration = LocalConfiguration.current
+            val density = LocalDensity.current
+            val haptic = LocalHapticFeedback.current
+            val scope = rememberCoroutineScope()
+
+            val screenHeightPx = with(density) { configuration.screenHeightDp.dp.toPx() }
+            var offsetY by remember { mutableFloatStateOf(0f) }
+            val miniPlayerOffset = screenHeightPx * 0.55f
+            val animatedOffset by animateFloatAsState(
+                targetValue = offsetY,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                    stiffness = Spring.StiffnessLow
+                ),
+                label = "panelOffset"
+            )
+
+            var showSplashScreen by remember { mutableStateOf(true) }
+
+            LaunchedEffect(isScanningNet) {
+                if (isScanningNet)
+                    networkScanner.startScanning { deviceNames ->
+                        networkDevicesList = deviceNames
+                    }
+                else networkScanner.stopScanning()
+            }
+
+            DisposableEffect(mediaController) {
+                val listener = object : Player.Listener {
+                    override fun onIsPlayingChanged(isPlaying: Boolean) {
+                        isPlayingState = isPlaying
+                        if (isPlaying) requestAudioSessionId()
+                    }
+
+                    override fun onPlaybackStateChanged(state: Int) {
+                        if (state == Player.STATE_ENDED) {
+                            isPlayingState = false
+                            currentPosition = 0
+                            mediaController?.seekTo(0)
+                            counterValue = 0
+                            audioMagnitude.intValue = 0
+                        }
+                    }
+                }
+
+                mediaController?.addListener(listener)
+                onDispose { mediaController?.removeListener(listener) }
+            }
+
+            LaunchedEffect(isPlayingState, isRecordingState, isFastForwarding) {
+                while (isPlayingState || isRecordingState || isFastForwarding) {
+                    mediaController?.let {
+                        if (isPlayingState) {
+                            currentPosition = it.currentPosition
+                            duration = it.duration.coerceAtLeast(0L)
+
+                            if (selectedSong?.folder != "Radio") {
+                                counterValue = (currentPosition / 1500).toInt() % 1000
+                            }
+                        }
+                    }
+                    delay(50)
+                }
+            }
+
+            LaunchedEffect(Unit) {
+                withContext(Dispatchers.IO) {
+                    musicFolderUris.forEach { uri ->
+                        try {
+                            context.contentResolver.takePersistableUriPermission(
+                                Uri.parse(uri),
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            )
+                        } catch (_: Exception) { }
+                    }
+
+                    rescanLibrary()
+
+                    // Mutăm DOAR setarea volumului pe Main Thread
+                    withContext(Dispatchers.Main) {
+                        mediaController?.volume =
+                            if (volumeLevel > 0) volumeLevel * volumeLevel * volumeLevel else 0f
+                    }
+
+                    showSplashScreen = false
+                }
+            }
+
+            Crossfade(targetState = showSplashScreen, label = "Splash") { isSplash ->
+                if (isSplash) {
+                    SplashView()
+                } else {
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .background(Color.Black)
+                    ) {
+                        Box(Modifier.fillMaxSize()) {
+                            Column(Modifier.fillMaxSize()) {
+                                if (offsetY > 100f) {
+                                    Box(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .height(40.dp)
+                                            .background(Color(0xFF202020))
+                                            .clickable { offsetY = 0f },
+                                        contentAlignment = Alignment.CenterStart
+                                    ) {
+                                        Icon(
+                                            Icons.Default.KeyboardArrowUp,
+                                            null,
+                                            tint = PlayOn,
+                                            modifier = Modifier.align(Alignment.Center)
+                                        )
+                                    }
+                                }
+
+                                MusicLibraryContainer(
+                                    allSongsList = allSongsList,
+                                    selectedSong = selectedSong,
+                                    searchQuery = searchQuery,
+                                    playlistsMap = playlistsMap,
+                                    refreshTrigger = refreshTrigger,
+                                    recFolderUri = recFolderUri?.toString(),
+                                    onSearchChange = { searchQuery = it },
+                                    onSongSelect = { song -> playSelectedSong(song) },
+                                    onClose = { }
+                                )
+                            }
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .offset { IntOffset(0, animatedOffset.roundToInt()) }
+                                .fillMaxSize()
+                                .zIndex(1f)
+                                .draggable(
+                                    state = rememberDraggableState { d ->
+                                        if (!isSettingsOpen)
+                                            offsetY =
+                                                (offsetY + d).coerceIn(0f, screenHeightPx)
+                                    },
+                                    orientation = Orientation.Vertical,
+                                    onDragStopped = { velocity ->
+                                        offsetY =
+                                            if (velocity < -500f || offsetY < miniPlayerOffset / 2)
+                                                0f else miniPlayerOffset
+                                    }
+                                )
+                        ) {
+                            RetroGoguPlayer(
+                                song = selectedSong ?: Song(
+                                    0,
+                                    "SELECT SONG",
+                                    "NO ARTIST",
+                                    "NONE",
+                                    "Unknown",
+                                    Uri.EMPTY,
+                                    ""
+                                ),
+                                isPlaying = isPlayingState,
+                                isRecording = isRecordingState,
+                                isFastForwarding = isFastForwarding,
+                                lastBtn = lastPressedBtn,
+                                wasPaused = wasPaused,
+                                currentPosition = currentPosition,
+                                counterValue = counterValue,
+                                duration = duration,
+                                vuLevel = if (isPlayingState) audioMagnitude.intValue else 0,
+                                isVolumeVisible = isVolumeVisible,
+                                playbackMode = playbackMode,
+                                repeatMode = repeatMode,
+                                isFavourite = isFavourite,
+                                isSettingsOpen = isSettingsOpen,
+                                isSystemLoading = false,
+                                osdMessage = osdMessage,
+                                osdColor = osdColor,
+                                skinIndex = skinIndex,
+
+                                onSkinChange = {
+                                    skinIndex = it
+                                    prefs.edit().putInt("skin_idx", it).apply()
+                                },
+
+                                onVolumeChange = {
+                                    volumeLevel = it
+                                    mediaController?.volume =
+                                        if (it > 0) it * it * it else 0f
+                                },
+
+                                onVolumeToggleVisibility = {
+                                    isVolumeVisible = !isVolumeVisible
+                                },
+
+                                onMuteToggle = {
+                                    volumeLevel =
+                                        if (volumeLevel > 0f) 0f else 0.7f
+                                },
+
+                                onShuffleToggle = {
+                                    playbackMode = (playbackMode + 1) % 4
+                                },
+
+                                onRepeatToggle = {
+                                    repeatMode = (repeatMode + 1) % 3
+                                },
+
+                                onFavouriteToggle = {
+                                    isFavourite = !isFavourite
+                                },
+
+                                onPlaylistAdd = { },
+
+                                onSearchClick = {
+                                    offsetY = screenHeightPx
+                                },
+
+                                onSettingsToggle = {
+                                    isSettingsOpen = !isSettingsOpen
+                                },
+
+                                onBgClick = {
+                                    if (isSettingsOpen) isSettingsOpen = false
+                                    else offsetY =
+                                        if (offsetY > 100f) 0f else miniPlayerOffset
+                                },
+
+                                onBtnClick = { idx ->
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    lastPressedBtn = idx
+
+                                    val isRadio = (selectedSong?.folder == "Radio")
+
+                                    when (idx) {
+                                        0 -> {
+                                            if (!isRadio) {
+                                                clickSound?.let { s ->
+                                                    s.seekTo(0); s.start()
+                                                }
+                                            }
+                                            mediaController?.pause()
+                                            mediaController?.seekTo(0)
+                                            isPlayingState = false
+                                            audioMagnitude.intValue = 0
+                                        }
+
+                                        4 -> {
+                                            if (!isRadio) {
+                                                clickSound?.let { s ->
+                                                    s.seekTo(0); s.start()
+                                                }
+                                            }
+                                            mediaController?.play()
+                                            isPlayingState = true
+                                        }
+
+                                        7 -> {
+                                            mediaController?.pause()
+                                            isPlayingState = false
+                                            audioMagnitude.intValue = 0
+                                        }
+                                    }
+
+                                    scope.launch {
+                                        delay(250)
+                                        lastPressedBtn = -1
+                                    }
+                                },
+
+                                onResetCounter = {
+                                    counterValue = 0
+                                },
+
+                                onManualSeek = {
+                                    mediaController?.seekTo(it)
+                                },
+
+                                onControlPanelToggle = { },
+                                onSongSelect = { },
+                                vuLevel = vuLevel,
+                                recBlink = 1f,
+                                volumeLevel = volumeLevel
+                            )
+                        }   // Box RetroGoguPlayer
+                    }       // Box mare
+                }           // Crossfade
+            }               // setContent
+        }                   // onCreate
+    }
+    val vuLevel by derivedStateOf {
+        ((audioMagnitude.intValue / 128f) * 7)
+            .roundToInt()
+            .coerceIn(0, 7)
+    }
+
+    private fun setupVisualizer(sessionId: Int) {
+        try {
+            visualizer?.release()
+
+            visualizer = Visualizer(sessionId).apply {
+                captureSize = Visualizer.getCaptureSizeRange()[1]
+
+                setDataCaptureListener(object : Visualizer.OnDataCaptureListener {
+                    override fun onWaveFormDataCapture(
+                        visualizer: Visualizer?,
+                        waveform: ByteArray?,
+                        samplingRate: Int
+                    ) {
+                        if (waveform != null) {
+                            val peak = waveform.maxOf { it.toInt().absoluteValue }
+                            audioMagnitude.intValue = peak
+                        }
+                    }
+
+                    override fun onFftDataCapture(
+                        visualizer: Visualizer?,
+                        fft: ByteArray?,
+                        samplingRate: Int
+                    ) {}
+                }, Visualizer.getMaxCaptureRate() / 2, true, false)
+
+                enabled = true
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+
+    // ---------------------------------------------------------
+    //  PLAY SELECTED SONG
+    // ---------------------------------------------------------
+    fun playSelectedSong(song: Song) {
+        val controller = mediaController ?: return
+        controller.stop()
+        controller.playWhenReady = false
+
+        selectedSong = song
+
+        val metadata = MediaMetadata.Builder()
+            .setTitle(song.title)
+            .setArtist(song.artist)
+            .build()
+
+        val mediaItem = MediaItem.Builder()
+            .setUri(song.uri)
+            .setMediaMetadata(metadata)
+            .build()
+
+        controller.setMediaItem(mediaItem)
+
+        if (song.folder == "Radio" || song.path == "SAF_Storage" || song.path.isNotEmpty())
+            controller.playWhenReady = true
+
+        val vol = if (volumeLevel > 0) volumeLevel else 0.7f
+        controller.volume = vol * vol * vol
+
+        controller.prepare()
+        controller.play()
+
+        isPlayingState = true
+        wasPaused = false
+        currentPosition = 0L
+        audioMagnitude.intValue = 0
+        isFavourite = playlistsMap["Favourite"]?.contains(song.id) == true
+    }
+
+    // ---------------------------------------------------------
+    //  NOTIFICATION CHANNEL
+    // ---------------------------------------------------------
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            val ch = NotificationChannel(
+                "GOGU",
+                "Playback",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            getSystemService(NotificationManager::class.java)
+                .createNotificationChannel(ch)
+        }
+    }
+
+    // ---------------------------------------------------------
+    //  REQUEST AUDIO SESSION ID
+    // ---------------------------------------------------------
+    private fun requestAudioSessionId() {
+        val controller = mediaController ?: return
+        val command = SessionCommand(CMD_GET_SESSION_ID, Bundle.EMPTY)
+        val resultFuture = controller.sendCustomCommand(command, Bundle.EMPTY)
+
+        resultFuture.addListener({
+            try {
+                val result: SessionResult = resultFuture.get()
+                val out = result.extras
+                val sessionId = out?.getInt(
+                    "AUDIO_SESSION_ID",
+                    C.AUDIO_SESSION_ID_UNSET
+                ) ?: C.AUDIO_SESSION_ID_UNSET
+
+                if (sessionId != C.AUDIO_SESSION_ID_UNSET && sessionId > 0) {
+                    setupVisualizer(sessionId)
+                    setupEqualizer(sessionId)
+                    setupDynamics(sessionId)
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    // ---------------------------------------------------------
+    //  EQUALIZER
+    // ---------------------------------------------------------
+    private fun setupEqualizer(id: Int) {
+        try {
+            equalizer = Equalizer(0, id).apply { enabled = true }
+        } catch (_: Exception) { }
+    }
+
+    // ---------------------------------------------------------
+    //  DYNAMICS PROCESSING
+    // ---------------------------------------------------------
+    private fun setupDynamics(id: Int) {
+        try {
+            if (Build.VERSION.SDK_INT >= 28) {
+                dynamicsProcessing = DynamicsProcessing(
+                    0,
+                    id,
+                    DynamicsProcessing.Config.Builder(
+                        0, 1, true,
+                        1, false,
+                        0, false,
+                        0, true
+                    ).build()
+                ).apply { enabled = true }
+            }
+        } catch (_: Exception) { }
+    }
+
+    // ---------------------------------------------------------
+    //  VU-METRE CU SMOOTHING
+    // ---------------------------------------------------------
+    private fun setupVisualizer(id: Int) {
+        try {
+            visualizer?.release()
+            visualizer = Visualizer(id).apply {
+                captureSize = Visualizer.getCaptureSizeRange()[1]
+
+                setDataCaptureListener(
+                    object : Visualizer.OnDataCaptureListener {
+
+                        override fun onWaveFormDataCapture(
+                            v: Visualizer?,
+                            w: ByteArray?,
+                            r: Int
+                        ) {
+                            if (w != null) {
+                                var sum = 0.0
+                                for (b in w) {
+                                    val amplitude = (b.toInt() and 0xFF) - 128
+                                    sum += amplitude * amplitude
+                                }
+
+                                val rms = sqrt(sum / w.size)
+                                val analog = (20 * kotlin.math.log10(rms + 1))
+                                    .coerceIn(0.0, 60.0)
+
+                                val scaled = (analog / 7.5)
+                                    .toInt()
+                                    .coerceIn(0, 7)
+
+                                val current = audioMagnitude.intValue
+
+                                audioMagnitude.intValue =
+                                    if (scaled >= current) scaled
+                                    else (current - 1).coerceAtLeast(0)
+                            }
+                        }
+
+                        override fun onFftDataCapture(
+                            v: Visualizer?,
+                            f: ByteArray?,
+                            r: Int
+                        ) { }
+                    },
+                    Visualizer.getMaxCaptureRate() / 2,
+                    true,
+                    false
+                )
+
+                enabled = true
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+
+    // ---------------------------------------------------------
+    //  PLAYLISTS
+    // ---------------------------------------------------------
+    private fun loadPlaylists(p: SharedPreferences): Map<String, List<Long>> {
+        val r = mutableMapOf<String, List<Long>>()
+        try {
+            val j = JSONObject(p.getString("playlists_json", "{}")!!)
+            j.keys().forEach { k ->
+                val a = j.getJSONArray(k)
+                val l = mutableListOf<Long>()
+                for (i in 0 until a.length()) l.add(a.getLong(i))
+                r[k] = l
+            }
+        } catch (_: Exception) { }
+
+        return r
+    }
+
+    // ---------------------------------------------------------
+    //  FETCH AUDIO
+    // ---------------------------------------------------------
+    private fun fetchAudioWithDetails(
+        context: Context,
+        prefs: SharedPreferences
+    ): List<Song> {
+
+        val list = mutableListOf<Song>()
+
+        context.contentResolver.query(
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+            arrayOf(
+                MediaStore.Audio.Media._ID,
+                MediaStore.Audio.Media.TITLE,
+                MediaStore.Audio.Media.ARTIST,
+                MediaStore.Audio.Media.DATA
+            ),
+            "${MediaStore.Audio.Media.IS_MUSIC}!=0",
+            null,
+            null
+        )?.use { cur ->
+            while (cur.moveToNext()) {
+                val path = cur.getString(3) ?: ""
+                list.add(
+                    Song(
+                        cur.getLong(0),
+                        cur.getString(1) ?: "Unknown",
+                        cur.getString(2) ?: "Unknown",
+                        File(path).parentFile?.name ?: "Unknown",
+                        "Pop",
+                        ContentUris.withAppendedId(
+                            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                            cur.getLong(0)
+                        ),
+                        path
+                    )
+                )
+            }
+        }
+
+        return list
+    }
+}
